@@ -12,6 +12,8 @@ Usage:
 
 import io
 import sys
+from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 # WHOOP sport names and some printed output contain non-ASCII characters;
@@ -22,6 +24,10 @@ import numpy as np
 import pandas as pd
 
 DATA_DIR = Path("whoop_data")
+
+# What counts as a "late" vs "early" workout, measured in local start hour.
+LATE_HOUR = 22
+EARLY_HOUR = 20
 
 # ---------------------------------------------------------------------------
 # Load data
@@ -68,6 +74,28 @@ def parse_offset_minutes(offset_str):
     return sign * (h * 60 + m)
 
 
+def infer_home_offset(offsets):
+    """
+    Infer your home timezone offset (in minutes) from your own data.
+
+    The offset you record most often is home. Somewhere that observes DST
+    reports two offsets an hour apart across the year — standard time and
+    summer time — so anything within 60 minutes of the mode also counts as
+    home; see the caller. Returns None if there are no usable offsets.
+    """
+    clean = offsets.dropna()
+    if clean.empty:
+        return None
+    return int(clean.mode().iloc[0])
+
+
+def format_offset(minutes):
+    """Render an offset in minutes as '+HH:MM' / '-HH:MM'."""
+    sign = "+" if minutes >= 0 else "-"
+    h, m = divmod(abs(int(minutes)), 60)
+    return f"{sign}{h:02d}:{m:02d}"
+
+
 print("=" * 60)
 print("  WHOOP DATA ANALYSIS")
 print("=" * 60)
@@ -90,35 +118,41 @@ print(f"Mean next-day recovery after high strain (>=14): {high_strain:.1f}%")
 print(f"Mean next-day recovery after low strain (<=7): {low_strain:.1f}%")
 
 # ---------------------------------------------------------------------------
-# Padel timing + next-day recovery
+# Top sport timing + next-day recovery
 # ---------------------------------------------------------------------------
-print("\n=== PADEL TIMING ===")
-padel = workouts[workouts["sport_name"] == "padel"].copy()
-padel["offset_min"] = padel["timezone_offset"].apply(parse_offset_minutes)
-padel["local_start"] = padel["start"] + pd.to_timedelta(padel["offset_min"], unit="m")
-padel["local_hour"] = padel["local_start"].dt.hour
-padel["date"] = padel["local_start"].dt.date
+# The sport analyzed here is whichever one you log most often — it's read from
+# your data rather than assumed.
+print("\n=== TOP SPORT TIMING ===")
+sport_counts = workouts["sport_name"].value_counts()
 
-print(f"Padel sessions: {len(padel)}")
-print("Hour distribution:")
-print(padel["local_hour"].value_counts().sort_index())
-after_10pm = (padel["local_hour"] >= 22).sum()
-if len(padel):
-    print(f"After 10pm: {after_10pm} ({100 * after_10pm / len(padel):.1f}%)")
+if sport_counts.empty:
+    print("No workouts with a sport name — skipping.")
+else:
+    top_sport = sport_counts.idxmax()
+    focus = workouts[workouts["sport_name"] == top_sport].copy()
+    focus["offset_min"] = focus["timezone_offset"].apply(parse_offset_minutes)
+    focus["local_start"] = focus["start"] + pd.to_timedelta(focus["offset_min"], unit="m")
+    focus["local_hour"] = focus["local_start"].dt.hour
+    focus["date"] = focus["local_start"].dt.date
 
-cycles["date"] = cycles["start"].dt.date
-cycles_r2 = cycles[["id", "date", "score_strain"]].copy()
-cycles_r2 = cycles_r2.merge(recovery_r, left_on="id", right_on="cycle_id", how="left")
-cycles_r2 = cycles_r2.sort_values("date").reset_index(drop=True)
-cycles_r2["next_day_recovery"] = cycles_r2["score_recovery_score"].shift(-1)
+    print(f"Most-logged sport: {top_sport} ({len(focus)} sessions)")
+    print("Hour distribution:")
+    print(focus["local_hour"].value_counts().sort_index())
+    late = (focus["local_hour"] >= LATE_HOUR).sum()
+    print(f"Starting {LATE_HOUR}:00 or later: {late} ({100 * late / len(focus):.1f}%)")
 
-padel_merged = padel[["date", "local_hour"]].merge(
-    cycles_r2[["date", "next_day_recovery"]], on="date", how="left"
-)
-late_padel_rec = padel_merged[padel_merged["local_hour"] >= 22]["next_day_recovery"].dropna()
-early_padel_rec = padel_merged[padel_merged["local_hour"] < 20]["next_day_recovery"].dropna()
-print(f"Next-day recovery after late padel (>=10pm, n={len(late_padel_rec)}): {late_padel_rec.mean():.1f}%")
-print(f"Next-day recovery after early padel (<8pm, n={len(early_padel_rec)}): {early_padel_rec.mean():.1f}%")
+    cycles_r2 = cycles[["id", "date", "score_strain"]].copy()
+    cycles_r2 = cycles_r2.merge(recovery_r, left_on="id", right_on="cycle_id", how="left")
+    cycles_r2 = cycles_r2.sort_values("date").reset_index(drop=True)
+    cycles_r2["next_day_recovery"] = cycles_r2["score_recovery_score"].shift(-1)
+
+    focus_merged = focus[["date", "local_hour"]].merge(
+        cycles_r2[["date", "next_day_recovery"]], on="date", how="left"
+    )
+    late_rec = focus_merged[focus_merged["local_hour"] >= LATE_HOUR]["next_day_recovery"].dropna()
+    early_rec = focus_merged[focus_merged["local_hour"] < EARLY_HOUR]["next_day_recovery"].dropna()
+    print(f"Next-day recovery after late {top_sport} (>={LATE_HOUR}:00, n={len(late_rec)}): {late_rec.mean():.1f}%")
+    print(f"Next-day recovery after early {top_sport} (<{EARLY_HOUR}:00, n={len(early_rec)}): {early_rec.mean():.1f}%")
 
 # ---------------------------------------------------------------------------
 # Sleep debt
@@ -133,31 +167,44 @@ avg_debt = main_sleep["score_sleep_needed_need_from_sleep_debt_milli"].mean() / 
 print(f"Avg sleep debt: {avg_debt:.2f} hrs")
 
 # ---------------------------------------------------------------------------
-# Travel periods (non-Montreal timezones)
+# Timezone / travel
 # ---------------------------------------------------------------------------
-print("\n=== TRAVEL PERIODS ===")
+# Home is inferred from your most common sleep timezone offset. Anything more
+# than an hour away from it counts as travel; the one-hour window keeps a DST
+# change at home from being reported as a trip.
+print("\n=== TIMEZONE / TRAVEL ===")
 sleep["offset_min"] = sleep["timezone_offset"].apply(parse_offset_minutes)
-non_montreal = sleep[~sleep["offset_min"].isin([-240, -300]) & (sleep["nap"] == False)]
-print("Non-Montreal timezone sessions:")
-print(non_montreal["timezone_offset"].value_counts())
-print(f"Total non-Montreal main sleep sessions: {len(non_montreal)}")
-travel_offsets = non_montreal["offset_min"].unique()
-print(f"Travel timezone offsets (minutes): {sorted(travel_offsets)}")
+home_offset = infer_home_offset(sleep["offset_min"])
+
+if home_offset is None:
+    print("No timezone offsets in the sleep data — skipping.")
+else:
+    away = sleep[
+        ((sleep["offset_min"] - home_offset).abs() > 60) & (sleep["nap"] == False)
+    ]
+    print(f"Home timezone offset: UTC{format_offset(home_offset)}")
+    print("Sessions away from home:")
+    print(away["timezone_offset"].value_counts())
+    print(f"Total main sleep sessions away from home: {len(away)}")
+    print(f"Away timezone offsets (minutes): {sorted(int(x) for x in away['offset_min'].unique())}")
 
 # ---------------------------------------------------------------------------
-# Sauna & ice-bath
+# Same-day sport pairings
 # ---------------------------------------------------------------------------
-print("\n=== SAUNA & ICE-BATH ===")
-sauna = workouts[workouts["sport_name"] == "sauna"].copy()
-ice_bath = workouts[workouts["sport_name"] == "ice-bath"].copy()
-print(f"Sauna sessions: {len(sauna)}")
-print(f"Ice-bath sessions: {len(ice_bath)}")
-sauna["date"] = sauna["start"].dt.date
-ice_bath["date"] = ice_bath["start"].dt.date
-combo_days = len(set(sauna["date"]) & set(ice_bath["date"]))
-print(f"Days with both sauna and ice-bath: {combo_days}")
-if len(sauna):
-    print(f"Ice-bath per sauna ratio: {len(ice_bath) / len(sauna):.2f}")
+# Which two activities do you tend to stack on the same day? Counted from the
+# data — no particular pair is assumed.
+print("\n=== SAME-DAY SPORT PAIRINGS ===")
+pair_days = Counter()
+for _, day_sports in workouts.dropna(subset=["sport_name"]).groupby("date")["sport_name"]:
+    for pair in combinations(sorted(set(day_sports)), 2):
+        pair_days[pair] += 1
+
+if not pair_days:
+    print("No days with two or more different sports.")
+else:
+    print("Top pairs by number of shared days:")
+    for (first, second), days in pair_days.most_common(5):
+        print(f"  {first} + {second}: {days} days")
 
 # ---------------------------------------------------------------------------
 # Sleep efficiency distribution
@@ -229,12 +276,12 @@ print(f"Avg nap duration: {nap_dur.mean() * 60:.0f} min, Max: {nap_dur.max() * 6
 # Sport distribution
 # ---------------------------------------------------------------------------
 print("\n=== SPORT DISTRIBUTION ===")
-sports = workouts["sport_name"].value_counts()
 total = len(workouts)
-print(sports.head(15))
-print(f"Top 3 as % of total: padel {100 * sports.get('padel', 0) / total:.1f}%, "
-      f"weightlifting {100 * sports.get('weightlifting_msk', 0) / total:.1f}%, "
-      f"sauna {100 * sports.get('sauna', 0) / total:.1f}%")
+print(sport_counts.head(15))
+if total:
+    print("Top 3 as % of total:")
+    for name, count in sport_counts.head(3).items():
+        print(f"  {name}: {100 * count / total:.1f}%")
 
 # ---------------------------------------------------------------------------
 # Sleep needed vs actual
