@@ -1,6 +1,12 @@
+<div align="center">
+
 # WHOOP Data Export & Analysis
 
-Export your complete personal WHOOP history to JSON and CSV using the WHOOP Developer API, then run a suite of exploratory analyses on it.
+**Export your complete personal WHOOP history to JSON and CSV using the WHOOP Developer API, then run a suite of exploratory analyses on it.**
+
+</div>
+
+---
 
 Two scripts:
 
